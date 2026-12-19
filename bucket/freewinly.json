@@ -1,10 +1,10 @@
 {
-    "version": "1.7.3",
+    "version": "1.8.0",
     "description": "Native, zero-dependency Windows 11 PC maintenance engine in pure PowerShell.",
     "homepage": "https://github.com/LycosLane/freewinly",
     "license": "MIT",
-    "url": "https://github.com/LycosLane/freewinly/releases/download/v1.7.3/FreeWinly.zip",
-    "hash": "833D64CCA886DE62C6746F8041299588406FDAFF5D13F169694A2901C980BF3F",
+    "url": "https://github.com/LycosLane/freewinly/releases/download/v1.8.0/FreeWinly.zip",
+    "hash": "F60F20008CC09D85EBB14D06E123BB143B315D3102B56C3532AAB32BC8F3E406",
     "bin": [
         [
             "freewinly.cmd",

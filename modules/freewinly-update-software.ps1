@@ -254,6 +254,9 @@ foreach ($pkg in $toUpdate) {
     } elseif ($exitCode -eq -1978335212) {
         Write-Host "[ Notice ] " -NoNewline -ForegroundColor Yellow
         Write-Host "(App in use - close and retry) (${elapsed}s)" -ForegroundColor Gray
+    } elseif ($exitCode -eq -1978335107) {
+        Write-Host "[ Notice ] " -NoNewline -ForegroundColor Yellow
+        Write-Host "(User-scope app - run non-Admin) (${elapsed}s)" -ForegroundColor Gray
     } elseif ($exitCode -eq 3010) {
         Write-Host "[ Notice ] " -NoNewline -ForegroundColor Yellow
         Write-Host "(Restart required) (${elapsed}s)" -ForegroundColor Gray

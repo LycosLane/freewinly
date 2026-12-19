@@ -609,6 +609,8 @@ foreach ($m in $activeModules) {
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $needsAdmin = @($activeModules | Where-Object { $_.RequiresAdmin -eq $true }).Count -gt 0
+$nonAdminModules = @($activeModules | Where-Object { -not $_.RequiresAdmin })
+$deferredAdminModules = @()
 
 if ($needsAdmin -and -not $isAdmin) {
     if ($Settings) {
@@ -619,32 +621,36 @@ if ($needsAdmin -and -not $isAdmin) {
     if (-not $Modules) {
         Save-ConfigState
     }
-    Write-Host "`nSelected tasks require Administrator privileges." -ForegroundColor Yellow
-    Write-Host "Launching elevated FreeWinly runner in a new window..." -ForegroundColor Cyan
-    $selectedNames = ($activeModules | Select-Object -ExpandProperty BaseName) -join ','
-    $psHost = try { (Get-Process -Id $PID).Path } catch { $null }
-    if (-not $psHost -or -not (Test-Path $psHost)) { $psHost = 'powershell.exe' }
+    if ($nonAdminModules.Count -gt 0) {
+        $deferredAdminModules = @($activeModules | Where-Object { $_.RequiresAdmin -eq $true })
+    } else {
+        Write-Host "`nSelected tasks require Administrator privileges." -ForegroundColor Yellow
+        Write-Host "Launching elevated FreeWinly runner in a new window..." -ForegroundColor Cyan
+        $selectedNames = ($activeModules | Select-Object -ExpandProperty BaseName) -join ','
+        $psHost = try { (Get-Process -Id $PID).Path } catch { $null }
+        if (-not $psHost -or -not (Test-Path $psHost)) { $psHost = 'powershell.exe' }
 
-    # Embed quotes around path arguments so spaces in install paths or ConfigPath never break PS 5.1 Start-Process
-    $elevationArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Run')
-    if ($isInteractiveSession) { $elevationArgs += '-Interactive' }
-    if ($SkipHooks) { $elevationArgs += '-SkipHooks' }
-    if ($selectedNames) { $elevationArgs += @('-Modules', "`"$selectedNames`"") }
-    if ($ConfigPath) { $elevationArgs += @('-ConfigPath', "`"$ConfigPath`"") }
-    if ($outputMode) { $elevationArgs += @('-OutputMode', $outputMode) }
+        # Embed quotes around path arguments so spaces in install paths or ConfigPath never break PS 5.1 Start-Process
+        $elevationArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Run')
+        if ($isInteractiveSession) { $elevationArgs += '-Interactive' }
+        if ($SkipHooks) { $elevationArgs += '-SkipHooks' }
+        if ($selectedNames) { $elevationArgs += @('-Modules', "`"$selectedNames`"") }
+        if ($ConfigPath) { $elevationArgs += @('-ConfigPath', "`"$ConfigPath`"") }
+        if ($outputMode) { $elevationArgs += @('-OutputMode', $outputMode) }
 
-    try {
-        if ($isInteractiveSession) {
-            Start-Process -FilePath $psHost -Verb RunAs -ArgumentList $elevationArgs -ErrorAction Stop
-            exit 0
-        } else {
-            $proc = Start-Process -FilePath $psHost -Verb RunAs -Wait -PassThru -ArgumentList $elevationArgs -ErrorAction Stop
-            exit $proc.ExitCode
+        try {
+            if ($isInteractiveSession) {
+                Start-Process -FilePath $psHost -Verb RunAs -ArgumentList $elevationArgs -ErrorAction Stop
+                exit 0
+            } else {
+                $proc = Start-Process -FilePath $psHost -Verb RunAs -Wait -PassThru -ArgumentList $elevationArgs -ErrorAction Stop
+                exit $proc.ExitCode
+            }
+        } catch {
+            Write-Host "`nAdministrator elevation was cancelled or rejected by user." -ForegroundColor Yellow
+            Write-Host "Elevated maintenance cannot continue without authorization." -ForegroundColor Gray
+            exit 1
         }
-    } catch {
-        Write-Host "`nAdministrator elevation was cancelled or rejected by user." -ForegroundColor Yellow
-        Write-Host "Elevated maintenance cannot continue without authorization." -ForegroundColor Gray
-        exit 1
     }
 }
 
@@ -705,6 +711,8 @@ function Get-WingetNoticeInfo {
         return @{ Text = 'No applicable update'; NeedsAdmin = $false }
     } elseif ($ExitCode -eq -1978335212) {
         return @{ Text = 'App in use - close and retry'; NeedsAdmin = $false }
+    } elseif ($ExitCode -eq -1978335107) {
+        return @{ Text = 'User-scope app (run non-Admin)'; NeedsAdmin = $false }
     } elseif ($ExitCode -eq 1618) {
         return @{ Text = 'Another installer running'; NeedsAdmin = $false }
     } elseif ($ExitCode -eq 3010) {
@@ -1034,8 +1042,73 @@ function Invoke-ModuleBatch {
 
 # 6.3 RUN ENABLED MODULES IN CONFIGURED SEQUENCE
 $hookErrors = $moduleErrors
-$batchResult = Invoke-ModuleBatch -TargetModules $activeModules
+$phase1Targets = if ($deferredAdminModules.Count -gt 0) { $nonAdminModules } else { $activeModules }
+$batchResult = Invoke-ModuleBatch -TargetModules $phase1Targets
 $moduleErrors += $batchResult.Errors
+$currentNotices = @($batchResult.Notices)
+
+# Persist Phase 1 module setting changes before launching elevated Phase 2 so elevated writes (e.g. lastRun) are not overwritten
+$settingsSnapshotAfter = ($discoveredModules | Select-Object BaseName, Enabled, Settings | ConvertTo-Json -Depth 6 -Compress)
+if (-not $Settings -and ($settingsSnapshotBefore -ne $settingsSnapshotAfter)) {
+    $configModified = $true
+}
+if ($configModified -and (Test-Path (Split-Path -Parent $ConfigPath))) {
+    Save-ConfigState
+    Write-Log "Configuration updated." "Green"
+    $configModified = $false
+}
+
+# 6.3b RUN DEFERRED ADMIN MODULES IN ELEVATED CHILD (preserving non-elevated context for user-scope WinGet apps)
+if ($deferredAdminModules.Count -gt 0) {
+    $elevatedTargets = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $wingetAdminRetry = @($currentNotices | Where-Object { $_.Module.BaseName -eq 'freewinly-update-software' -and $_.NeedsAdmin })
+    if ($wingetAdminRetry.Count -gt 0) {
+        $elevatedTargets.Add($wingetAdminRetry[0].Module)
+    }
+    foreach ($am in $deferredAdminModules) {
+        if (-not ($elevatedTargets | Where-Object { $_.BaseName -eq $am.BaseName })) {
+            $elevatedTargets.Add($am)
+        }
+    }
+
+    $elevNames = ($elevatedTargets | Select-Object -ExpandProperty BaseName) -join ','
+    Write-Host "`nLaunching elevated runner for Administrator task(s): $elevNames..." -ForegroundColor Cyan
+    $psHost = try { (Get-Process -Id $PID).Path } catch { $null }
+    if (-not $psHost -or -not (Test-Path $psHost)) { $psHost = 'powershell.exe' }
+
+    $elevArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Run', '-SkipHooks', '-Modules', "`"$elevNames`"")
+    if ($ConfigPath) { $elevArgs += @('-ConfigPath', "`"$ConfigPath`"") }
+    if ($outputMode) { $elevArgs += @('-OutputMode', $outputMode) }
+
+    try {
+        $proc = Start-Process -FilePath $psHost -Verb RunAs -Wait -PassThru -ArgumentList $elevArgs -ErrorAction Stop
+        if ($proc.ExitCode -eq 0) {
+            Write-Host "  [ OK ] Elevated task(s) completed cleanly." -ForegroundColor Green
+            if ($wingetAdminRetry.Count -gt 0) {
+                $currentNotices = @($currentNotices | Where-Object { -not ($_.Module.BaseName -eq 'freewinly-update-software' -and $_.NeedsAdmin) })
+            }
+        } else {
+            $moduleErrors++
+            $currentNotices = @($currentNotices) + @([PSCustomObject]@{
+                Module     = $elevatedTargets[0]
+                Reason     = "Elevated task(s) reported warnings/errors (press L for log)"
+                Retryable  = $true
+                NeedsAdmin = $true
+                IsError    = $true
+            })
+        }
+    } catch {
+        $moduleErrors++
+        Write-Log "Administrator elevation for '$elevNames' was cancelled or rejected by user." "Yellow"
+        $currentNotices = @($currentNotices) + @([PSCustomObject]@{
+            Module     = $elevatedTargets[0]
+            Reason     = "Administrator elevation cancelled (press E to retry as Admin)"
+            Retryable  = $true
+            NeedsAdmin = $true
+            IsError    = $true
+        })
+    }
+}
 
 # 6.4 POST-COMMANDS HOOK (With Prompt Injection Security Firewall)
 if (-not $SkipHooks -and $config -and $config.postCommands -and $config.postCommands.Count -gt 0) {
@@ -1047,18 +1120,11 @@ if (-not $SkipHooks -and $config -and $config.postCommands -and $config.postComm
     }
 }
 
-# Persist if any module updated its Settings (skip if transient CLI -Settings override was passed)
-$settingsSnapshotAfter = ($discoveredModules | Select-Object BaseName, Enabled, Settings | ConvertTo-Json -Depth 6 -Compress)
-if (-not $Settings -and ($settingsSnapshotBefore -ne $settingsSnapshotAfter)) {
-    $configModified = $true
-}
-
 if ($configModified -and (Test-Path (Split-Path -Parent $ConfigPath))) {
     Save-ConfigState
     Write-Log "Configuration updated." "Green"
 }
 
-$currentNotices = @($batchResult.Notices)
 Show-RunSummary -Notices $currentNotices
 
 if ($moduleErrors -eq 0) {

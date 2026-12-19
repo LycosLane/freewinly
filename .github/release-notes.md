@@ -1,9 +1,7 @@
-## FreeWinly v1.7.3
+## FreeWinly v1.8.0
 
-Bug fixes and hardening following the v1.7.2 codebase audit:
+Two-phase privilege handling for WinGet user-scope and Admin maintenance tasks:
 
-- **Hook State & Retry Accounting:** Fixed unary-comma array wrapping in `Invoke-SecuredCommandsHook` and `Invoke-SecuredPackagesHook` so cleared hooks are properly removed from `config.json`, and preserved non-retryable module error counts during `[R]` retries.
-- **Standalone Self-Updater:** Fixed nested directory copying in `core/freewinly-self-update.ps1` so subdirectories like `assets\icons\` are updated in place without creating duplicate nested folders.
-- **Event Log & Dry-Run Status Accuracy:** Fixed false `[ Notice ]` output on clean event logs, surfaced detected hardware/applaunch/Windows Update findings as `[ Notice ]` in `-Check` Standard Mode, and eliminated duplicate WinGet scans when zero updates are pending.
-- **Task Scheduler & Packaging:** Fixed the Logon task trigger `.Delay` property, stripped gitignored `*_local_*.ps1` and `*_custom_*.ps1` modules in `tools/bundle.ps1`, and added UTF-8 encoding wrappers for standalone `freewinly-update-software.ps1 -Action Run`.
-- **Hardening & Exit Codes:** Resolved relative non-existent `-ConfigPath` values against PowerShell `$PWD`, validated config integer and schedule defaults safely, fixed WinGet cache prefix matching in `freewinly-clean-cache.ps1`, guarded `Clear-Host` in headless `-Run` mode, and improved exit code / cleanup status reporting in PATH and uninstall helpers.
+- **Two-Phase Non-Elevated + Elevated Execution:** When FreeWinly starts non-elevated with both standard and Administrator-required modules enabled (such as `freewinly-trim-ssd`), non-admin modules now run first in the non-elevated context so user-scope WinGet packages (like `MartinStorsjo.LLVM-MinGW.UCRT`) can upgrade cleanly without hitting `ExitCode -1978335107`.
+- **Automatic Admin Follow-Up:** Any WinGet package that reports `Requires Admin` (`0x80073d28`) during the non-elevated pass is automatically queued alongside the `RequiresAdmin` modules into the elevated UAC child run, then returns to a single unified summary and `[R]`/`[E]`/`[L]` prompt.
+- **Clearer WinGet Notice:** Mapped WinGet exit code `-1978335107` to `"User-scope app (run non-Admin)"` in both `freewinly.ps1` and `modules/freewinly-update-software.ps1`.
